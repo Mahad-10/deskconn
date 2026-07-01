@@ -277,14 +277,15 @@ func ConnectDeviceRealm(ctx context.Context, realm, cfgDirectory string, useP2P 
 
 	defer func() { _ = session.Leave() }()
 
-	return ConnectWebrtc(ctx, session, realm, authid, privKey, cfgDirectory)
+	wampSession, _, err := ConnectWebrtc(ctx, session, realm, authid, privKey, cfgDirectory)
+	return wampSession, err
 }
 
 func ConnectWebrtc(ctx context.Context, session *xconn.Session, realm, authid, privateKey,
-	cfgDirectory string) (*xconn.Session, error) {
+	cfgDirectory string) (*xconn.Session, *xconnwebrtc.WebRTCSession, error) {
 	authenticator, err := xconnauth.NewCryptoSignAuthenticator(authid, privateKey, map[string]any{})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	iceServers, err := GetOrRefreshTURNServers(ctx, authid, privateKey, cfgDirectory)
@@ -305,12 +306,12 @@ func ConnectWebrtc(ctx context.Context, session *xconn.Session, realm, authid, p
 		ICEServers:               iceServers,
 	}
 
-	finalSession, err := xconnwebrtc.ConnectWAMP(config)
+	wampSession, webrtcSession, err := xconnwebrtc.ConnectWAMPAndWebRTC(config)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return finalSession, nil
+	return wampSession, webrtcSession, nil
 }
 
 func FetchDevicesFromCloud(cfgDirectory string) ([]Device, error) {

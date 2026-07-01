@@ -81,3 +81,7 @@ require (
 	golang.org/x/time v0.14.0 // indirect
 	golang.org/x/tools v0.38.0 // indirect
 )
+
+replace (
+	github.com/xconnio/xconn-webrtc-go => /home/maddy/scm/xconnio/xconn-webrtc-go
+)

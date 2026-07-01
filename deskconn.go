@@ -67,6 +67,7 @@ type Deskconn struct {
 	logs            *logSessions
 	indexer         *IndexService
 	wallpaper       *Wallpaper
+	trackStreamer   *TrackStreamer
 }
 
 func NewDeskconn(screen *Screen, mpris *MPRIS, audio *Audio) *Deskconn {
@@ -82,6 +83,7 @@ func NewDeskconn(screen *Screen, mpris *MPRIS, audio *Audio) *Deskconn {
 		audio:           audio,
 		printer:         NewPrinter(),
 		logs:            newLogSessions(),
+		trackStreamer:   newTrackStreamer(nil),
 	}
 	if screen != nil {
 		d.wallpaper = NewWallpaper(screen.SessionBus())
@@ -101,6 +103,14 @@ func NewDeskconn(screen *Screen, mpris *MPRIS, audio *Audio) *Deskconn {
 
 	d.indexer = indexer
 	return d
+}
+
+// SetPCLookup provides the function that maps a WAMP session ID to its
+// WebRTC PeerConnection. Call this once after NewDeskconn, before Register.
+func (d *Deskconn) SetPCLookup(fn PCLookup) {
+	d.trackStreamer.mu.Lock()
+	d.trackStreamer.lookup = fn
+	d.trackStreamer.mu.Unlock()
 }
 
 // StartIndexer starts the background file indexer.
@@ -124,6 +134,10 @@ func (d *Deskconn) Register(session *xconn.Session) error {
 		ProcedureFileDelete:          d.handleFileDelete,
 		ProcedureFileCopy:            d.handleFileCopy,
 		ProcedureFileDownload:        d.handleFileDownload,
+		ProcedureFileStream:          d.handleFileStream,
+		ProcedureFileStreamTrack:       d.trackStreamer.handleFileStreamTrack,
+		ProcedureFileStreamTrackAnswer: d.trackStreamer.handleFileStreamTrackAnswer,
+		ProcedureFileStreamStop:        d.trackStreamer.handleFileStreamStop,
 		ProcedureFileUpload:          d.handleFileUpload,
 		ProcedureFileSearch:          d.handleFileSearch,
 		ProcedurePrinterList:         d.printer.handleListPrinters,

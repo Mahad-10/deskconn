@@ -8,6 +8,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/xconnio/xconn-go"
+	xconnwebrtc "github.com/xconnio/xconn-webrtc-go"
 )
 
 type ProxyCall struct {
@@ -118,15 +119,17 @@ type Config struct {
 }
 
 type ClientSessions struct {
-	deviceSessionByRealm map[string]*xconn.Session
-	connectedAtByRealm   map[string]time.Time
-	loggedIn             bool
+	deviceSessionByRealm  map[string]*xconn.Session
+	webrtcSessionByRealm  map[string]*xconnwebrtc.WebRTCSession
+	connectedAtByRealm    map[string]time.Time
+	loggedIn              bool
 	sync.Mutex
 }
 
 func NewClientSessions() *ClientSessions {
 	return &ClientSessions{
 		deviceSessionByRealm: make(map[string]*xconn.Session),
+		webrtcSessionByRealm: make(map[string]*xconnwebrtc.WebRTCSession),
 		connectedAtByRealm:   make(map[string]time.Time),
 	}
 }
@@ -138,11 +141,19 @@ func (c *ClientSessions) SessionByRealm(authid string) (*xconn.Session, bool) {
 	return session, ok
 }
 
-func (c *ClientSessions) StoreDeviceSession(realm string, session *xconn.Session) {
+func (c *ClientSessions) StoreDeviceSession(realm string, session *xconn.Session, webrtcSession *xconnwebrtc.WebRTCSession) {
 	c.Lock()
 	c.deviceSessionByRealm[realm] = session
+	c.webrtcSessionByRealm[realm] = webrtcSession
 	c.connectedAtByRealm[realm] = time.Now()
 	c.Unlock()
+}
+
+func (c *ClientSessions) WebRTCSessionByRealm(realm string) (*xconnwebrtc.WebRTCSession, bool) {
+	c.Lock()
+	defer c.Unlock()
+	s, ok := c.webrtcSessionByRealm[realm]
+	return s, ok
 }
 
 func (c *ClientSessions) DeviceSessions() map[string]int64 {
@@ -158,6 +169,7 @@ func (c *ClientSessions) DeviceSessions() map[string]int64 {
 func (c *ClientSessions) DeleteDeviceSession(realm string) {
 	c.Lock()
 	delete(c.deviceSessionByRealm, realm)
+	delete(c.webrtcSessionByRealm, realm)
 	delete(c.connectedAtByRealm, realm)
 	c.Unlock()
 }
@@ -166,6 +178,7 @@ func (c *ClientSessions) Disconnect(realm string) {
 	c.Lock()
 	session := c.deviceSessionByRealm[realm]
 	delete(c.deviceSessionByRealm, realm)
+	delete(c.webrtcSessionByRealm, realm)
 	delete(c.connectedAtByRealm, realm)
 	c.Unlock()
 
@@ -178,6 +191,7 @@ func (c *ClientSessions) DisconnectAll() {
 	c.Lock()
 	sessions := c.deviceSessionByRealm
 	c.deviceSessionByRealm = make(map[string]*xconn.Session)
+	c.webrtcSessionByRealm = make(map[string]*xconnwebrtc.WebRTCSession)
 	c.connectedAtByRealm = make(map[string]time.Time)
 	c.Unlock()
 
@@ -226,17 +240,17 @@ func (c *ClientSessions) EnsureDeviceSessionWithUpgrade(ctx context.Context, rea
 // returns the WebRTC session. Returns nil on failure.
 func (c *ClientSessions) upgradeToWebRTC(cloudSession *xconn.Session, authid, privateKey, realm,
 	cfgDirectory string) *xconn.Session {
-	webrtcSession, err := ConnectWebrtc(context.Background(), cloudSession, realm, authid, privateKey, cfgDirectory)
+	wampSession, webrtcSession, err := ConnectWebrtc(context.Background(), cloudSession, realm, authid, privateKey, cfgDirectory)
 	if err != nil {
 		log.Printf("webrtc upgrade: failed to connect: %v", err)
 		return nil
 	}
 
-	c.StoreDeviceSession(realm, webrtcSession)
+	c.StoreDeviceSession(realm, wampSession, webrtcSession)
 
 	log.Printf("webrtc upgrade: session for %s upgraded to WebRTC", realm)
-	go c.reconnectLoop(webrtcSession, authid, privateKey, realm, cfgDirectory) //nolint
-	return webrtcSession
+	go c.reconnectLoop(wampSession, authid, privateKey, realm, cfgDirectory) //nolint
+	return wampSession
 }
 
 // EnsureP2PDeviceSession returns the cached session if one exists. Otherwise it
@@ -260,15 +274,15 @@ func (c *ClientSessions) EnsureP2PDeviceSession(ctx context.Context, realm,
 		return nil, err
 	}
 
-	webrtcSession, err := ConnectWebrtc(ctx, cloudSession, realm, authid, privateKey, cfgDirectory)
+	wampSession, webrtcSession, err := ConnectWebrtc(ctx, cloudSession, realm, authid, privateKey, cfgDirectory)
 	if err != nil {
 		return nil, err
 	}
 
 	_ = cloudSession.Leave()
-	c.StoreDeviceSession(realm, webrtcSession)
-	go c.reconnectLoop(webrtcSession, authid, privateKey, realm, cfgDirectory) //nolint
-	return webrtcSession, nil
+	c.StoreDeviceSession(realm, wampSession, webrtcSession)
+	go c.reconnectLoop(wampSession, authid, privateKey, realm, cfgDirectory) //nolint
+	return wampSession, nil
 }
 
 func (c *ClientSessions) reconnectLoop(session *xconn.Session, authid, privateKey, realm, cfgDirectory string) {
@@ -287,7 +301,7 @@ func (c *ClientSessions) reconnectLoop(session *xconn.Session, authid, privateKe
 			time.Sleep(retryDelay)
 			continue
 		}
-		webrtcSession, err := ConnectWebrtc(context.Background(), cloudSession, realm, authid, privateKey, cfgDirectory)
+		wampSession, webrtcSession, err := ConnectWebrtc(context.Background(), cloudSession, realm, authid, privateKey, cfgDirectory)
 		if err != nil {
 			log.Printf("failed to connect using webrtc: %v", err)
 			retryDelay *= 2
@@ -300,14 +314,14 @@ func (c *ClientSessions) reconnectLoop(session *xconn.Session, authid, privateKe
 		_ = cloudSession.Leave()
 		if sess, ok := c.SessionByRealm(realm); ok {
 			if sess.Connected() {
-				_ = webrtcSession.Leave()
+				_ = wampSession.Leave()
 				break
 			}
 
 			c.DeleteDeviceSession(realm)
 		}
-		c.StoreDeviceSession(realm, webrtcSession)
-		<-webrtcSession.Done()
+		c.StoreDeviceSession(realm, wampSession, webrtcSession)
+		<-wampSession.Done()
 	}
 }
 

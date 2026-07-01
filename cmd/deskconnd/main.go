@@ -9,10 +9,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/pion/webrtc/v4"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/xconnio/deskconn"
@@ -257,6 +259,16 @@ start:
 	defer audio.Close()
 	deskconnApis := deskconn.NewDeskconn(screen, mpris, audio)
 
+	// wampPCs maps WAMP session ID → WebRTC PeerConnection for track streaming.
+	var wampPCsMu sync.RWMutex
+	wampPCs := make(map[uint64]*webrtc.PeerConnection)
+
+	deskconnApis.SetPCLookup(func(wampSessionID uint64) *webrtc.PeerConnection {
+		wampPCsMu.RLock()
+		defer wampPCsMu.RUnlock()
+		return wampPCs[wampSessionID]
+	})
+
 	if err := deskconnApis.Register(localSession); err != nil {
 		log.Fatal(err)
 	}
@@ -367,6 +379,30 @@ start:
 				time.Sleep(retryDelay)
 				continue
 			}
+
+			webRtcManager.OnWAMPSession(func(wampSessionID uint64, answerer *xconnwebrtc.Answerer) {
+				pc := answerer.Connection()
+				if pc == nil {
+					return
+				}
+				wampPCsMu.Lock()
+				wampPCs[wampSessionID] = pc
+				wampPCsMu.Unlock()
+
+				pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+					switch state {
+					case webrtc.PeerConnectionStateFailed,
+						webrtc.PeerConnectionStateClosed:
+						wampPCsMu.Lock()
+						if wampPCs[wampSessionID] == pc {
+							delete(wampPCs, wampSessionID)
+						}
+						wampPCsMu.Unlock()
+					case webrtc.PeerConnectionStateDisconnected:
+						log.Debugf("wamp pc disconnected for session %d; keeping it alive for recovery", wampSessionID)
+					}
+				})
+			})
 
 			go func(initialExpiresAt int64) {
 				currentExpiresAt := initialExpiresAt
